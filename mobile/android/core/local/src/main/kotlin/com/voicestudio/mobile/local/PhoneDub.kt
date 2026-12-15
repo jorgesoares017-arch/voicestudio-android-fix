@@ -178,6 +178,10 @@ class PhoneDubPipeline(private val store: PhoneDubStore,private val engine: Loca
         }
         if(checkpoint.segments.isEmpty()) throw ClientFailure("mobile.simple.no_speech")
         require(checkpoint.segments.size<=10000)
+        // Release ASR and translator native resources before loading OmniVoice to avoid OOM at ~67%
+        System.gc()
+        System.runFinalization()
+        Thread.sleep(100) // Brief pause for GC to reclaim native memory
         val cloneIdentity=modelPin(clone).identity
         val referenceHashes=mutableMapOf<String,String>()
         fun referenceHash(segment: DubSegmentState): String {
@@ -219,13 +223,18 @@ class PhoneDubPipeline(private val store: PhoneDubStore,private val engine: Loca
                     val saved=PcmFile(store.file(id,segment.referenceFile));saved.read(0,saved.frames.toInt())
                 } else if(request.referenceText!=null) {
                     val saved=PcmFile(store.file(id,"voice-reference.pcm"));saved.read(0,saved.frames.toInt())
-                } else pcm.clip(segment.speech.start,if(wholeSegment) segment.speech.end else minOf(segment.speech.end,segment.speech.start+8.0))
+                } else pcm.clip(segment.speech.start,if(wholeSegment) segment.speech.end else minOf(segment.speech.end,segment.speech.start+6.0))
+                // Hard limit: reference audio max 6 seconds (144000 samples at 24kHz) to prevent OOM during cloning
+                if(reference.samples.size > 144000) {
+                    reference=LocalAudio(reference.samples.copyOf(144000), reference.sampleRate)
+                }
                 val referenceText=(if(segment.referenceFile!=null) segment.referenceText else request.referenceText ?: segment.referenceText)?.takeIf {it.isNotBlank()} ?: run {
-                    val recognized=if(duration<=8.0&&!segment.referenceNeedsTranscription) segment.speech.text else engine.transcribe(asr,reference).trim()
+                    val recognized=if(duration<=6.0&&!segment.referenceNeedsTranscription) segment.speech.text else engine.transcribe(asr,reference).trim()
                     val text=recognized.ifBlank {
                         if(segment.referenceNeedsTranscription) throw ClientFailure("mobile.simple.no_speech")
                         // Quiet or short clip: use the whole segment with its own transcript, never a clip with someone else's words.
                         reference=pcm.clip(segment.speech.start,segment.speech.end)
+                        if(reference.samples.size > 144000) reference=LocalAudio(reference.samples.copyOf(144000), reference.sampleRate)
                         segment.speech.text
                     }
                     segment=segment.copy(referenceText=text)
@@ -240,7 +249,10 @@ class PhoneDubPipeline(private val store: PhoneDubStore,private val engine: Loca
                     val render=DubRender(index,cached.sha256,frames.toLong(),target.code,fingerprint,rendered.name,segment.id,dubSegmentScope(segment,target.code),checkpoint.originalHash,referenceIdentity,cloneIdentity)
                     save(checkpoint.copy(renders=checkpoint.renders.filterNot {it.target==target.code&&it.index==index}+render));continue
                 }
-                val generated=engine.clone(clone,requireNotNull(segment.translations[target.code]),reference,referenceText,nativeProgress("mobile.android.stage_render",base,1))
+                // Timeout watchdog: 120s max per segment to prevent infinite loop at 67%
+                val generated=withTimeoutOrNull(120_000) {
+                    engine.clone(clone,requireNotNull(segment.translations[target.code]),reference,referenceText,nativeProgress("mobile.android.stage_render",base,1))
+                } ?: throw ClientFailure("mobile.android.clone_timeout")
                 val fitted=fitTiming(generated,frames)
                 val pending=File(rendered.parentFile,rendered.name+".pending")
                 writePcm(fitted,pending);currentCoroutineContext().ensureActive();authorize()
